@@ -1,49 +1,35 @@
 /**
  * CF Pages Function: POST /api/waitlist
- * Captures email signups, sends notification via Resend.
+ * Captures email signups, sends the owner a notification via Resend.
+ * Abuse guard (validation, rate limits, duplicate and quota protection): lib/waitlist-guard.mjs.
+ * Optional KV binding WAITLIST_KV makes the limits global; without it they hold per isolate.
  */
+import { guardSignup, markNotified, memoryStore } from "../../lib/waitlist-guard.mjs";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const RATE_LIMIT = 3;
-const RATE_WINDOW_MS = 60_000;
-const rateMap = new Map();
-
-function isRateLimited(ip) {
-  const now = Date.now();
-  if (rateMap.size > 1000) {
-    for (const [key, entry] of rateMap) {
-      if (now > entry.resetAt) rateMap.delete(key);
-    }
-  }
-  const entry = rateMap.get(ip);
-  if (!entry || now > entry.resetAt) {
-    rateMap.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    return false;
-  }
-  entry.count++;
-  return entry.count > RATE_LIMIT;
-}
+const fallbackStore = memoryStore();
 
 export async function onRequestPost(context) {
   try {
+    const store = context.env.WAITLIST_KV || fallbackStore;
     const ip = context.request.headers.get("cf-connecting-ip") ||
-      context.request.headers.get("x-forwarded-for")?.split(",")[0] || "unknown";
+      context.request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
 
-    if (isRateLimited(ip)) {
-      return Response.json({ error: "Too many requests. Try again in a minute." }, { status: 429 });
+    let body = null;
+    try {
+      body = await context.request.json();
+    } catch {
+      body = null;
     }
 
-    const { email } = await context.request.json();
-
-    if (!email || typeof email !== "string" || !EMAIL_RE.test(email.trim())) {
-      return Response.json({ error: "Valid email required" }, { status: 400 });
+    const verdict = await guardSignup({ body, ip, store });
+    if (verdict.status !== 200) {
+      return Response.json(verdict.body, { status: verdict.status });
     }
 
-    const sanitized = email.trim().toLowerCase().slice(0, 254);
     const resendKey = context.env.RESEND_API_KEY;
     const notifyEmail = context.env.WAITLIST_NOTIFY_EMAIL;
 
-    if (resendKey && notifyEmail) {
+    if (verdict.notify && resendKey && notifyEmail) {
       const res = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
@@ -53,17 +39,20 @@ export async function onRequestPost(context) {
         body: JSON.stringify({
           from: "TitleScore <onboarding@resend.dev>",
           to: notifyEmail,
-          subject: `[TitleScore Waitlist] ${sanitized}`,
-          text: `New waitlist signup: ${sanitized}\nTime: ${new Date().toISOString()}`,
+          subject: `[TitleScore Waitlist] ${verdict.email}`,
+          text: `New waitlist signup: ${verdict.email}\nTime: ${new Date().toISOString()}`,
         }),
       });
-      if (!res.ok) {
+      if (res.ok) {
+        await markNotified({ store, key: verdict.key });
+      } else {
         console.error("Resend failed:", res.status);
       }
+    } else if (!verdict.notify) {
+      console.log(`[waitlist] accepted without notification (${verdict.reason})`);
     }
 
-    console.log("[waitlist] new signup recorded");
-    return Response.json({ message: "You're on the list!" });
+    return Response.json(verdict.body);
   } catch (error) {
     console.error("Waitlist error:", error);
     return Response.json({ error: "Failed to join waitlist" }, { status: 500 });
