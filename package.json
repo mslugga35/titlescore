@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:waitlist": "node --test tests/waitlist-guard.test.mjs"
+    "test:waitlist": "node --test tests/waitlist-guard.test.mjs tests/waitlist-flow.test.mjs"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.78.0",

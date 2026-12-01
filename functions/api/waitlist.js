@@ -1,16 +1,17 @@
 /**
  * CF Pages Function: POST /api/waitlist
- * Captures email signups, sends the owner a notification via Resend.
- * Abuse guard (validation, rate limits, duplicate and quota protection): lib/waitlist-guard.mjs.
- * Optional KV binding WAITLIST_KV makes the limits global; without it they hold per isolate.
+ * Flow (lib/waitlist-flow.mjs): validate and rate-limit -> SAVE the signup to WAITLIST_KV -> notify the owner via
+ * Resend (capped per site) -> Telegram alerts on volume, send failures and account quota (70% / 90%).
+ * Without the WAITLIST_KV binding it still works from memory, and alerts that signups are not durable.
  */
-import { guardSignup, markNotified, memoryStore } from "../../lib/waitlist-guard.mjs";
+import { memoryStore } from "../../lib/waitlist-guard.mjs";
+import { handleWaitlist } from "../../lib/waitlist-flow.mjs";
 
 const fallbackStore = memoryStore();
 
 export async function onRequestPost(context) {
   try {
-    const store = context.env.WAITLIST_KV || fallbackStore;
+    const kv = context.env.WAITLIST_KV;
     const ip = context.request.headers.get("cf-connecting-ip") ||
       context.request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
 
@@ -21,38 +22,17 @@ export async function onRequestPost(context) {
       body = null;
     }
 
-    const verdict = await guardSignup({ body, ip, store });
-    if (verdict.status !== 200) {
-      return Response.json(verdict.body, { status: verdict.status });
-    }
-
-    const resendKey = context.env.RESEND_API_KEY;
-    const notifyEmail = context.env.WAITLIST_NOTIFY_EMAIL;
-
-    if (verdict.notify && resendKey && notifyEmail) {
-      const res = await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${resendKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from: "TitleScore <onboarding@resend.dev>",
-          to: notifyEmail,
-          subject: `[TitleScore Waitlist] ${verdict.email}`,
-          text: `New waitlist signup: ${verdict.email}\nTime: ${new Date().toISOString()}`,
-        }),
-      });
-      if (res.ok) {
-        await markNotified({ store, key: verdict.key });
-      } else {
-        console.error("Resend failed:", res.status);
-      }
-    } else if (!verdict.notify) {
-      console.log(`[waitlist] accepted without notification (${verdict.reason})`);
-    }
-
-    return Response.json(verdict.body);
+    const r = await handleWaitlist({
+      store: kv || fallbackStore,
+      durable: !!kv,
+      env: context.env,
+      site: "TitleScore",
+      from: "TitleScore <onboarding@resend.dev>",
+      ip,
+      body,
+    });
+    console.log(`[waitlist] ${r.log}`);
+    return Response.json(r.body, { status: r.status });
   } catch (error) {
     console.error("Waitlist error:", error);
     return Response.json({ error: "Failed to join waitlist" }, { status: 500 });
