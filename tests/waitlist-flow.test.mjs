@@ -186,6 +186,7 @@ test('N5 fixed: missing Resend config releases the claim; IPv4-mapped IPv6 maps 
   await run({ store, fetch: f, ip: '4.4.4.4', body: { email: 'cfg@company.com' } });
   assert.equal(f.resend().length, 1, 'address notifies once config is fixed');
   assert.equal(ipBucket('::ffff:198.51.100.7'), '198.51.100.7');
+  assert.equal(ipBucket('::ffff:c633:6407'), '198.51.100.7');
 });
 
 test('N3/N4: d1StoreFor caches one store per binding; cleanup uses the exp index', async () => {
