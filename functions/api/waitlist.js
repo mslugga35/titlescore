@@ -4,7 +4,7 @@
  * via Resend (capped per site and across sites) -> Telegram alerts after the response (waitUntil).
  * Without the WAITLIST_DB binding it runs from memory, answers 503 when an email fails, and alerts "no-durable-store".
  */
-import { d1Store, memoryStore } from "../../lib/waitlist-guard.mjs";
+import { d1StoreFor, memoryStore } from "../../lib/waitlist-guard.mjs";
 import { handleWaitlist, pickEnv } from "../../lib/waitlist-flow.mjs";
 
 const fallbackStore = memoryStore();
@@ -15,6 +15,9 @@ export async function onRequestPost(context) {
     const db = context.env.WAITLIST_DB;
     // Only Cloudflare's own header is trusted; without it every request shares one bucket.
     const ip = context.request.headers.get("cf-connecting-ip") || "no-cf-ip";
+    if (Number(context.request.headers.get("content-length") || 0) > MAX_BODY) {
+      return Response.json({ error: "Valid email required" }, { status: 413 });
+    }
     const raw = await context.request.text();
     let body = null;
     if (raw.length <= MAX_BODY) {
@@ -26,7 +29,7 @@ export async function onRequestPost(context) {
     }
 
     const r = await handleWaitlist({
-      store: db ? d1Store(db) : fallbackStore,
+      store: db ? d1StoreFor(db) : fallbackStore,
       env: pickEnv(context.env),
       site: "TitleScore",
       from: "TitleScore <onboarding@resend.dev>",

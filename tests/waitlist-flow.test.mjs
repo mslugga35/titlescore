@@ -171,3 +171,28 @@ test('repeat signup: refreshed record, no second email', async () => {
 test('pickEnv passes only the four keys the flow needs', () => {
   assert.deepEqual(Object.keys(pickEnv({ ...ENV, PATH: 'x', STRIPE_SECRET_KEY: 'sk' })).sort(), Object.keys(ENV).sort());
 });
+
+test('N2 fixed: store down -> store-error alert still reaches Telegram (memory throttle fallback)', async () => {
+  const dead = { durable: true, get: async () => { throw new Error('down'); }, put: async () => { throw new Error('down'); }, del: async () => { throw new Error('down'); }, incr: async () => { throw new Error('down'); }, claim: async () => { throw new Error('down'); } };
+  const f = fakeFetch();
+  const r = await runFlush({ store: dead, fetch: f, body: { email: 'x@company.com' } });
+  assert.equal(r.status, 503);
+  assert.equal(f.telegram().filter((c) => c.body.text.includes('store-error')).length, 1);
+});
+
+test('N5 fixed: missing Resend config releases the claim; IPv4-mapped IPv6 maps to IPv4', async () => {
+  const store = d1(); const f = fakeFetch();
+  await run({ store, fetch: f, env: { TELEGRAM_BOT_TOKEN: 't', TELEGRAM_ALERT_CHAT_ID: '1' }, body: { email: 'cfg@company.com' } });
+  await run({ store, fetch: f, ip: '4.4.4.4', body: { email: 'cfg@company.com' } });
+  assert.equal(f.resend().length, 1, 'address notifies once config is fixed');
+  assert.equal(ipBucket('::ffff:198.51.100.7'), '198.51.100.7');
+});
+
+test('N3/N4: d1StoreFor caches one store per binding; cleanup uses the exp index', async () => {
+  const { d1StoreFor, D1_INDEX } = await import('../lib/waitlist-guard.mjs');
+  const db = fakeD1();
+  assert.equal(d1StoreFor(db), d1StoreFor(db));
+  const s = d1StoreFor(db); await s.incr('x', 60);
+  const idx = db.raw.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='waitlist_kv_exp'").get();
+  assert.ok(idx && D1_INDEX.includes('waitlist_kv_exp'));
+});
