@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkEmail, hasInjection, guardSignup, markNotified, memoryStore, LIMITS } from '../lib/waitlist-guard.mjs';
+import { checkEmail, hasInjection, guardSignup, memoryStore, LIMITS } from '../lib/waitlist-guard.mjs';
 
 test('rejects the probe patterns seen on 2026-12-01', () => {
   for (const e of ['p1-001@example.com', 'ba7@example.org', 'x@mail.example.com', 'a@b.test', 'a@host.invalid', 'a@x.localhost', 'z@foo.local'])
@@ -32,7 +32,6 @@ test('same address again: 200 but no second notification', async () => {
   const { store, now } = ctx();
   const a = await guardSignup({ body: { email: 'real@company.com' }, ip: '1.1.1.1', store, now });
   assert.equal(a.status, 200); assert.equal(a.notify, true);
-  await markNotified({ store, key: a.key, now });
   const b = await guardSignup({ body: { email: 'REAL+again@company.com' }, ip: '2.2.2.2', store, now });
   assert.equal(b.status, 200); assert.equal(b.notify, false); assert.equal(b.reason, 'duplicate');
 });
@@ -53,7 +52,7 @@ test('site notification cap stops a flood from many IPs', async () => {
   for (let i = 0; i < 40; i++) {
     const v = await guardSignup({ body: { email: `person${i}@company.com` }, ip: `10.0.0.${i}`, store, now });
     assert.equal(v.status, 200);
-    if (v.notify) { sent++; await markNotified({ store, key: v.key, now }); }
+    if (v.notify) sent++;
   }
   assert.equal(sent, LIMITS.notifyPerHour);
 });

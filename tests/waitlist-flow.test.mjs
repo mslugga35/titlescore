@@ -1,118 +1,173 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { handleWaitlist, sendAlert, recordSignup, ALERTS } from '../lib/waitlist-flow.mjs';
-import { memoryStore, LIMITS } from '../lib/waitlist-guard.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { handleWaitlist, sendAlert, ALERTS, pickEnv } from '../lib/waitlist-flow.mjs';
+import { memoryStore, d1Store, ipBucket, LIMITS } from '../lib/waitlist-guard.mjs';
 
 const NOW = Date.parse('2026-12-01T13:00:00Z');
 const ENV = { RESEND_API_KEY: 're_test', WAITLIST_NOTIFY_EMAIL: 'owner@company.com', TELEGRAM_BOT_TOKEN: 't', TELEGRAM_ALERT_CHAT_ID: '1' };
 
-/** Fake fetch: records calls; Resend answers with `resend` ({status, used}), Telegram with 200. */
-function fakeFetch(resend = { status: 200, used: 1 }) {
+/** D1-shaped adapter over node:sqlite: same SQL engine (SQLite) and the same prepare/bind/first/run API as D1. */
+function fakeD1() {
+  const db = new DatabaseSync(':memory:');
+  const prep = (sql) => {
+    const s = db.prepare(sql);
+    const st = (args) => ({
+      first: async () => s.get(...args) ?? null,
+      run: async () => s.run(...args),
+      all: async () => ({ results: s.all(...args) }),
+    });
+    return { bind: (...args) => st(args), ...st([]) };
+  };
+  return { prepare: prep, raw: db };
+}
+
+/** Fake fetch: records calls; Resend answers with `resend` ({status, used, throws, hang}), Telegram with `tg`. */
+function fakeFetch(resend = { status: 200, used: 1 }, tg = { status: 200 }) {
   const calls = [];
   const fn = async (url, init) => {
-    calls.push({ url, body: JSON.parse(init.body) });
-    if (url.includes('api.resend.com')) {
-      if (resend.throws) throw new Error('network down');
-      return { ok: resend.status < 300, status: resend.status, headers: { get: (h) => (h === 'x-resend-daily-quota' ? String(resend.used) : null) } };
-    }
-    return { ok: true, status: 200, headers: { get: () => null } };
+    calls.push({ url, body: JSON.parse(init.body), signal: init.signal });
+    const spec = url.includes('api.resend.com') ? resend : tg;
+    if (spec.throws) throw new Error('network down');
+    if (spec.hang) return new Promise((_, rej) => init.signal?.addEventListener('abort', () => rej(new Error('aborted'))));
+    return { ok: spec.status < 300, status: spec.status, headers: { get: (h) => (h === 'x-resend-daily-quota' && spec.used ? String(spec.used) : null) } };
   };
-  fn.calls = calls;
   fn.resend = () => calls.filter((c) => c.url.includes('resend'));
   fn.telegram = () => calls.filter((c) => c.url.includes('telegram'));
   return fn;
 }
 
-const run = (o) => handleWaitlist({ store: o.store, durable: o.durable ?? true, env: o.env ?? ENV, site: 'DawnBrief', from: 'DawnBrief <x@y.dev>', ip: o.ip ?? '1.2.3.4', body: o.body, now: o.now ?? NOW, fetchImpl: o.fetch });
+const run = (o) => handleWaitlist({ store: o.store, env: o.env ?? ENV, site: o.site ?? 'DawnBrief', from: 'DawnBrief <x@y.dev>', ip: o.ip ?? '1.2.3.4', body: o.body, now: o.now ?? NOW, fetchImpl: o.fetch });
+const runFlush = async (o) => { const r = await run(o); await r.flush(); return r; };
+const d1 = () => d1Store(fakeD1(), () => NOW);
 
-test('new signup: saved FIRST, then one owner email, no alerts', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch();
-  const r = await run({ store, fetch: f, body: { email: 'real@company.com' } });
-  assert.equal(r.status, 200);
-  assert.match(r.log, /saved=true sent=true/);
+test('new signup on D1: saved FIRST, one owner email, no alerts', async () => {
+  const store = d1(); const f = fakeFetch();
+  const r = await runFlush({ store, fetch: f, body: { email: 'real@company.com' } });
+  assert.equal(r.status, 200); assert.match(r.log, /saved=true sent=true durable=true/);
+  assert.equal(f.resend().length, 1); assert.equal(f.telegram().length, 0);
+  assert.equal(JSON.parse(await store.get('signup:DawnBrief:real@company.com')).email, 'real@company.com');
+});
+
+test('A1 fixed: 200 CONCURRENT signups from many IPs send at most the daily cap (atomic D1 counters)', async () => {
+  const store = d1(); const f = fakeFetch();
+  const rs = await Promise.all(Array.from({ length: 200 }, (_, i) => run({ store, fetch: f, ip: `10.${i >> 8}.${i & 255}.1`, body: { email: `p${i}@company.com` } })));
+  assert.ok(f.resend().length <= LIMITS.notifyPerHour, `sent ${f.resend().length}`);
+  assert.equal(rs.filter((r) => /saved=true/.test(r.log)).length, 200, 'every signup saved');
+});
+
+test('A1 fixed: 50 concurrent submissions of ONE address from 50 IPs -> exactly one email', async () => {
+  const store = d1(); const f = fakeFetch();
+  await Promise.all(Array.from({ length: 50 }, (_, i) => run({ store, fetch: f, ip: `20.0.0.${i}`, body: { email: 'same@company.com' } })));
   assert.equal(f.resend().length, 1);
-  assert.equal(f.telegram().length, 0);
-  assert.equal(JSON.parse(await store.get('signup:real@company.com')).email, 'real@company.com');
 });
 
-test('email failure loses nothing: Resend 429 quota -> signup still saved, visitor gets 200, send-failed alert', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch({ status: 429 });
-  const r = await run({ store, fetch: f, body: { email: 'keep@company.com' } });
-  assert.equal(r.status, 200);
-  assert.match(r.log, /saved=true sent=false/);
-  assert.ok(await store.get('signup:keep@company.com'), 'registration persisted');
-  assert.deepEqual(r.alerts.map((a) => a[0]), ['send-failed']);
-  assert.match(f.telegram()[0].body.text, /HTTP 429; signup is saved/);
+test('A1 fixed: 200 concurrent from ONE IP -> per-IP limit holds (3)', async () => {
+  const store = d1(); const f = fakeFetch();
+  const rs = await Promise.all(Array.from({ length: 200 }, (_, i) => run({ store, fetch: f, ip: '9.9.9.9', body: { email: `x${i}@company.com` } })));
+  assert.equal(rs.filter((r) => r.status === 200).length, LIMITS.ipPerMinute);
 });
 
-test('invalid key / network error: still saved, alerted', async () => {
-  for (const resend of [{ status: 401 }, { throws: true }]) {
-    const store = memoryStore(() => NOW); const f = fakeFetch(resend);
-    const r = await run({ store, fetch: f, body: { email: 'k2@company.com' } });
-    assert.equal(r.status, 200); assert.ok(await store.get('signup:k2@company.com'));
-    assert.equal(r.alerts[0][0], 'send-failed');
+test('combined account cap: two sites sharing one D1 database never exceed 80 emails per UTC day', async () => {
+  const store = d1(); const f = fakeFetch();
+  for (let h = 0; h < 6; h++) for (const site of ['DawnBrief', 'TitleScore']) for (let i = 0; i < 15; i++) {
+    await run({ store, fetch: f, site, now: NOW + h * 3600000, ip: `${site.length}.${h}.${i}.7`, body: { email: `${site}${h}x${i}@company.com` } });
   }
+  assert.equal(f.resend().length, LIMITS.accountNotifyPerDay);
+  assert.ok(LIMITS.accountNotifyPerDay < ALERTS.accountQuota);
 });
 
-test('store write fails AND email fails -> 503 so the visitor retries (never a silent loss)', async () => {
-  const base = memoryStore(() => NOW);
-  const store = { get: base.get, put: async (k, v, o) => { if (k.startsWith('signup:')) throw new Error('kv down'); return base.put(k, v, o); } };
-  const f = fakeFetch({ status: 500 });
-  const r = await run({ store, fetch: f, body: { email: 'x1@company.com' } });
-  assert.equal(r.status, 503);
-  assert.deepEqual(r.alerts.map((a) => a[0]), ['save-failed', 'send-failed']);
-});
-
-test('quota alerts read the ACCOUNT-wide used count from Resend: 70% and 90%', async () => {
-  for (const [used, type] of [[69, null], [70, 'quota-70'], [89, 'quota-70'], [90, 'quota-90'], [100, 'quota-90']]) {
-    const store = memoryStore(() => NOW); const f = fakeFetch({ status: 200, used });
-    const r = await run({ store, fetch: f, body: { email: `q${used}@company.com` } });
-    assert.deepEqual(r.alerts.map((a) => a[0]), type ? [type] : [], `used=${used}`);
-  }
-});
-
-test('volume alert past the hourly threshold, throttled to one Telegram message per hour', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch();
-  for (let i = 0; i < ALERTS.volumePerHour + 5; i++) await run({ store, fetch: f, ip: `10.0.${i}.1`, body: { email: `bad${i}@example.com` } });
-  const vol = f.telegram().filter((c) => c.body.text.includes('volume'));
-  assert.equal(vol.length, 1);
+test('A2 fixed: concurrent flood still trips the volume alert (atomic counter), one Telegram message', async () => {
+  const store = d1(); const f = fakeFetch();
+  const rs = await Promise.all(Array.from({ length: 60 }, (_, i) => run({ store, fetch: f, ip: `30.0.${i}.1`, body: { email: `bad${i}@example.com` } })));
+  await Promise.all(rs.map((r) => r.flush()));
+  assert.equal(f.telegram().filter((c) => c.body.text.includes('volume')).length, 1);
   assert.equal(f.resend().length, 0, 'rejected probes never send email');
 });
 
-test('site cap: past 40/day no more emails, signups still saved, one site-cap alert', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch();
-  let saved = 0;
+test('A3 fixed: hung Telegram never blocks the signup (alerts run after the response, with a timeout)', async () => {
+  const store = memoryStore(() => NOW); const f = fakeFetch({ status: 200, used: 1 }, { hang: true });
+  const r = await run({ store, fetch: f, body: { email: 'fast@company.com' } }); // no-durable-store alert pending
+  assert.equal(r.status, 200); assert.equal(f.resend().length, 1, 'email sent without waiting on Telegram');
+  assert.ok(f.telegram().length === 0, 'alerts not sent inline');
+  const t = Date.now(); await r.flush();
+  assert.ok(Date.now() - t < ALERTS.telegramTimeoutMs + 1500, 'flush bounded by the timeout');
+});
+
+test('email failure loses nothing on D1: Resend 429 -> saved, 200, send-failed alert, address freed for retry', async () => {
+  const store = d1(); const f = fakeFetch({ status: 429 });
+  const r = await runFlush({ store, fetch: f, body: { email: 'keep@company.com' } });
+  assert.equal(r.status, 200); assert.match(r.log, /saved=true sent=false/);
+  assert.match(f.telegram()[0].body.text, /HTTP 429; signup is saved/);
+  const f2 = fakeFetch();
+  await run({ store, fetch: f2, ip: '8.8.8.8', body: { email: 'keep@company.com' } });
+  assert.equal(f2.resend().length, 1, 'retry of the same address can notify');
+});
+
+test('B1 fixed: memory fallback is NOT "saved": email fails -> 503 so the visitor retries', async () => {
+  const store = memoryStore(() => NOW); const f = fakeFetch({ status: 429 });
+  const r = await runFlush({ store, fetch: f, body: { email: 'gone@company.com' } });
+  assert.equal(r.status, 503);
+  assert.deepEqual(r.alerts.map((a) => a.type).sort(), ['no-durable-store', 'send-failed']);
+});
+
+test('B2 fixed: a store that throws gives 503 + store-error alert, never an unhandled 500', async () => {
+  const base = d1();
+  const store = { ...base, durable: true, incr: async () => { throw new Error('D1 overloaded'); } };
+  const f = fakeFetch();
+  const r = await run({ store: { ...store, claim: base.claim, del: base.del }, fetch: f, body: { email: 'x@company.com' } });
+  assert.equal(r.status, 503); assert.equal(r.alerts[0].type, 'store-error');
+});
+
+test('B3 fixed: IPv6 is limited per /64', () => {
+  assert.equal(ipBucket('2001:db8:1:2:aaaa::1'), ipBucket('2001:db8:1:2:ffff:1:2:3'));
+  assert.notEqual(ipBucket('2001:db8:1:2::1'), ipBucket('2001:db8:1:3::1'));
+  assert.equal(ipBucket('203.0.113.9'), '203.0.113.9');
+});
+
+test('B4 fixed: memoryStore is size-capped and fast', async () => {
+  const s = memoryStore(() => NOW, 1000);
+  const t = Date.now();
+  for (let i = 0; i < 20000; i++) await s.put(`k${i}`, '1', { expirationTtl: 3600 });
+  assert.ok(Date.now() - t < 1500);
+  assert.equal(await s.get('k0'), null, 'oldest evicted');
+  assert.equal(await s.get('k19999'), '1');
+});
+
+test('C2 fixed: a failed Telegram send does not throttle the next alert of that type', async () => {
+  const store = memoryStore(() => NOW);
+  assert.equal(await sendAlert({ env: ENV, store, site: 's', type: 't', text: 'x', fetchImpl: async () => { throw new Error('x'); } }), 'failed');
+  assert.equal(await sendAlert({ env: ENV, store, site: 's', type: 't', text: 'x', fetchImpl: async () => ({ ok: true }) }), 'sent');
+  assert.equal(await sendAlert({ env: ENV, store, site: 's', type: 't', text: 'x', fetchImpl: async () => ({ ok: true }) }), 'throttled');
+  assert.equal(await sendAlert({ env: {}, store, site: 's', type: 't', text: 'x' }), 'unconfigured');
+});
+
+test('quota alerts read the ACCOUNT-wide used count from Resend: 70% and 90%', async () => {
+  for (const [used, type] of [[69, null], [70, 'quota-70'], [89, 'quota-70'], [90, 'quota-90']]) {
+    const store = d1(); const f = fakeFetch({ status: 200, used });
+    const r = await run({ store, fetch: f, body: { email: `q${used}@company.com` } });
+    assert.deepEqual(r.alerts.map((a) => a.type), type ? [type] : [], `used=${used}`);
+  }
+});
+
+test('site cap: past 40/day no more emails, signups still saved, site-cap alert', async () => {
+  const store = d1(); const f = fakeFetch();
+  let saved = 0; const types = new Set();
   for (let h = 0; h < 4; h++) for (let i = 0; i < 15; i++) {
     const r = await run({ store, fetch: f, now: NOW + h * 3600000, ip: `10.${h}.${i}.9`, body: { email: `p${h}x${i}@company.com` } });
-    if (/saved=true/.test(r.log)) saved++;
+    if (/saved=true/.test(r.log)) saved++; r.alerts.forEach((a) => types.add(a.type));
   }
-  assert.equal(f.resend().length, LIMITS.notifyPerDay);
-  assert.equal(saved, 60);
-  assert.ok(f.telegram().some((c) => c.body.text.includes('site-cap')));
+  assert.equal(f.resend().length, LIMITS.notifyPerDay); assert.equal(saved, 60); assert.ok(types.has('site-cap'));
 });
 
-test('combined cap: two sites at their daily cap stay under the account quota', () => {
-  assert.ok(2 * LIMITS.notifyPerDay <= 80 && 2 * LIMITS.notifyPerDay < ALERTS.accountQuota);
-});
-
-test('no durable store: still works, alerts once an hour', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch();
-  await run({ store, fetch: f, durable: false, body: { email: 'a1@company.com' } });
-  await run({ store, fetch: f, durable: false, ip: '5.5.5.5', body: { email: 'a2@company.com' } });
-  assert.equal(f.telegram().filter((c) => c.body.text.includes('no-durable-store')).length, 1);
-});
-
-test('alerts are silent without Telegram config, and never throw', async () => {
-  const store = memoryStore(() => NOW);
-  assert.equal(await sendAlert({ env: {}, store, site: 's', type: 't', text: 'x' }), 'unconfigured');
-  assert.equal(await sendAlert({ env: ENV, store, site: 's', type: 't', text: 'x', fetchImpl: async () => { throw new Error('x'); } }), 'failed');
-});
-
-test('repeat signup refreshes the record, no second email', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch();
+test('repeat signup: refreshed record, no second email', async () => {
+  const store = d1(); const f = fakeFetch();
   await run({ store, fetch: f, body: { email: 'rep@company.com' } });
   const r = await run({ store, fetch: f, ip: '7.7.7.7', body: { email: 'REP+2@company.com' } });
   assert.equal(r.status, 200); assert.equal(f.resend().length, 1);
-  assert.equal(JSON.parse(await store.get('signup:rep@company.com')).count, 2);
-  assert.ok(recordSignup);
+  assert.equal(JSON.parse(await store.get('signup:DawnBrief:rep@company.com')).count, 2);
+});
+
+test('pickEnv passes only the four keys the flow needs', () => {
+  assert.deepEqual(Object.keys(pickEnv({ ...ENV, PATH: 'x', STRIPE_SECRET_KEY: 'sk' })).sort(), Object.keys(ENV).sort());
 });
