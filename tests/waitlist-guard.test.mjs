@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { checkEmail, hasInjection, guardSignup, memoryStore, LIMITS } from '../lib/waitlist-guard.mjs';
 
 test('rejects the probe patterns seen on 2026-12-01', () => {
-  for (const e of ['p1-001@example.com', 'ba7@example.org', 'x@mail.example.com', 'a@b.test', 'a@host.invalid', 'a@x.localhost', 'z@foo.local'])
+  for (const e of ['p1-001@example.com', 'ba7@example.org', 'x@mail.example.com', 'a@b.test', 'a@host.invalid', 'a@x.localhost', 'z@foo.local', 'z@foo.onion'])
     assert.equal(checkEmail(e).reason, 'reserved', e);
   for (const e of ['a@b.com%0d%0abcc:x@y.com', 'a@b.com\r\nbcc: x@y.com', 'a@b.com\nSubject: hi', 'a@b.com%0Abcc:x'])
     assert.equal(checkEmail(e).reason, 'injection', e);

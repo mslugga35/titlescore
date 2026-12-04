@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { handleWaitlist, sendAlert, ALERTS, pickEnv } from '../lib/waitlist-flow.mjs';
-import { memoryStore, d1Store, ipBucket, LIMITS } from '../lib/waitlist-guard.mjs';
+import { memoryStore, d1Store, ipBucket, readJson, LIMITS } from '../lib/waitlist-guard.mjs';
 
 const NOW = Date.parse('2026-12-01T13:00:00Z');
 const ENV = { RESEND_API_KEY: 're_test', WAITLIST_NOTIFY_EMAIL: 'owner@company.com', TELEGRAM_BOT_TOKEN: 't', TELEGRAM_ALERT_CHAT_ID: '1' };
@@ -86,8 +86,8 @@ test('A2 fixed: concurrent flood still trips the volume alert (atomic counter), 
 });
 
 test('A3 fixed: hung Telegram never blocks the signup (alerts run after the response, with a timeout)', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch({ status: 200, used: 1 }, { hang: true });
-  const r = await run({ store, fetch: f, body: { email: 'fast@company.com' } }); // no-durable-store alert pending
+  const store = d1(); const f = fakeFetch({ status: 200, used: 70 }, { hang: true });
+  const r = await run({ store, fetch: f, body: { email: 'fast@company.com' } }); // quota-70 alert pending
   assert.equal(r.status, 200); assert.equal(f.resend().length, 1, 'email sent without waiting on Telegram');
   assert.ok(f.telegram().length === 0, 'alerts not sent inline');
   const t = Date.now(); await r.flush();
@@ -104,11 +104,44 @@ test('email failure loses nothing on D1: Resend 429 -> saved, 200, send-failed a
   assert.equal(f2.resend().length, 1, 'retry of the same address can notify');
 });
 
-test('B1 fixed: memory fallback is NOT "saved": email fails -> 503 so the visitor retries', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch({ status: 429 });
-  const r = await runFlush({ store, fetch: f, body: { email: 'gone@company.com' } });
-  assert.equal(r.status, 503);
-  assert.deepEqual(r.alerts.map((a) => a.type).sort(), ['no-durable-store', 'send-failed']);
+test('F2: no durable store (missing binding or memory) -> 503, NO email, no-durable-store alert', async () => {
+  for (const [i, store] of [null, memoryStore(() => NOW)].entries()) {
+    const f = fakeFetch();
+    const r = await runFlush({ store, site: `F2-${i}`, fetch: f, body: { email: 'gone@company.com' } });
+    assert.equal(r.status, 503); assert.equal(f.resend().length, 0);
+    assert.deepEqual(r.alerts.map((a) => a.type), ['no-durable-store']);
+    assert.equal(f.telegram().length, 1, 'the alert still reaches Telegram without a store');
+  }
+});
+
+test('F5: one address is limited to 5 requests a day from any number of IPs, known or new alike', async () => {
+  const store = d1(); const f = fakeFetch();
+  const send = (i, now = NOW) => run({ store, fetch: f, now, ip: `40.0.0.${i}`, body: { email: `one+${i}@company.com` } });
+  const statuses = []; for (let i = 0; i < 7; i++) statuses.push((await send(i)).status);
+  assert.deepEqual(statuses, [200, 200, 200, 200, 200, 429, 429]);
+  assert.equal(f.resend().length, 1);
+  assert.equal(JSON.parse(await store.get('signup:DawnBrief:one@company.com')).count, LIMITS.emailPerDay, 'limited requests write no signup row');
+  assert.equal((await send(9, NOW + 86400000)).status, 200, 'next day works again');
+});
+
+test('C5: a store failure after the claim frees the address, so a retry still notifies the owner', async () => {
+  const base = d1(); const f = fakeFetch(); let broken = true;
+  const store = { ...base, incr: async (k, ttl) => { if (broken && k.startsWith('notify:')) throw new Error('D1 down'); return base.incr(k, ttl); } };
+  assert.equal((await run({ store, fetch: f, body: { email: 'mid@company.com' } })).status, 503);
+  broken = false;
+  assert.equal((await run({ store, fetch: f, body: { email: 'mid@company.com' } })).status, 200);
+  assert.equal(f.resend().length, 1);
+});
+
+test('F3: the body is cut off at the limit even without a Content-Length', async () => {
+  let pulled = 0; let cancelled = false;
+  const endless = new ReadableStream({ pull(c) { pulled++; c.enqueue(new Uint8Array(1024).fill(97)); }, cancel() { cancelled = true; } });
+  assert.equal(await readJson({ body: endless }, 4096), null);
+  assert.ok(cancelled && pulled <= 7, `stopped after ${pulled} KB`);
+  const req = (body) => new Request('https://x.dev', { method: 'POST', body });
+  assert.deepEqual(await readJson(req('{"email":"a@b.co"}'), 4096), { email: 'a@b.co' });
+  assert.equal(await readJson(req('not json'), 4096), null);
+  assert.equal(await readJson(new Request('https://x.dev'), 4096), null);
 });
 
 test('B2 fixed: a store that throws gives 503 + store-error alert, never an unhandled 500', async () => {
