@@ -124,9 +124,9 @@ test('F5: one address is limited to 5 requests a day from any number of IPs, kno
   assert.equal((await send(9, NOW + 86400000)).status, 200, 'next day works again');
 });
 
-test('C5: a store failure after the claim frees the address, so a retry still notifies the owner', async () => {
+test('C5: a store outage mid-request (cleanup failing too) leaves no claim, so a retry still notifies the owner', async () => {
   const base = d1(); const f = fakeFetch(); let broken = true;
-  const store = { ...base, incr: async (k, ttl) => { if (broken && k.startsWith('notify:')) throw new Error('D1 down'); return base.incr(k, ttl); } };
+  const store = { ...base, del: async (k) => { if (broken) throw new Error('D1 down'); return base.del(k); }, incr: async (k, ttl) => { if (broken && k.startsWith('notify:')) throw new Error('D1 down'); return base.incr(k, ttl); } };
   assert.equal((await run({ store, fetch: f, body: { email: 'mid@company.com' } })).status, 503);
   broken = false;
   assert.equal((await run({ store, fetch: f, body: { email: 'mid@company.com' } })).status, 200);
