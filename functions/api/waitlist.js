@@ -2,12 +2,11 @@
  * CF Pages Function: POST /api/waitlist
  * Flow (lib/waitlist-flow.mjs): atomic limits + reservation -> SAVE the signup to D1 (WAITLIST_DB) -> notify the owner
  * via Resend (capped per site and across sites) -> Telegram alerts after the response (waitUntil).
- * Without the WAITLIST_DB binding it runs from memory, answers 503 when an email fails, and alerts "no-durable-store".
+ * Without the WAITLIST_DB binding it refuses signups (503), sends no email, and alerts "no-durable-store".
  */
-import { d1StoreFor, memoryStore } from "../../lib/waitlist-guard.mjs";
+import { d1StoreFor, readJson } from "../../lib/waitlist-guard.mjs";
 import { handleWaitlist, pickEnv } from "../../lib/waitlist-flow.mjs";
 
-const fallbackStore = memoryStore();
 const MAX_BODY = 4096;
 
 export async function onRequestPost(context) {
@@ -18,18 +17,10 @@ export async function onRequestPost(context) {
     if (Number(context.request.headers.get("content-length") || 0) > MAX_BODY) {
       return Response.json({ error: "Valid email required" }, { status: 413 });
     }
-    const raw = await context.request.text();
-    let body = null;
-    if (raw.length <= MAX_BODY) {
-      try {
-        body = JSON.parse(raw);
-      } catch {
-        body = null;
-      }
-    }
+    const body = await readJson(context.request, MAX_BODY);
 
     const r = await handleWaitlist({
-      store: db ? d1StoreFor(db) : fallbackStore,
+      store: db ? d1StoreFor(db) : null,
       env: pickEnv(context.env),
       site: "TitleScore",
       from: "TitleScore <onboarding@resend.dev>",

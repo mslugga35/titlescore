@@ -91,8 +91,8 @@ test('A2 fixed: concurrent flood still trips the volume alert (atomic counter), 
 });
 
 test('A3 fixed: hung Telegram never blocks the signup (alerts run after the response, with a timeout)', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch({ status: 200, used: 1 }, { hang: true });
-  const r = await run({ store, fetch: f, body: { email: 'fast@company.com' } }); // no-durable-store alert pending
+  const store = d1(); const f = fakeFetch({ status: 429 }, { hang: true });
+  const r = await run({ store, fetch: f, body: { email: 'fast@company.com' } }); // send-failed alert pending
   assert.equal(r.status, 200); assert.equal(f.resend().length, 1, 'email sent without waiting on Telegram');
   assert.ok(f.telegram().length === 0, 'alerts not sent inline');
   const t = Date.now(); await r.flush();
@@ -109,11 +109,28 @@ test('email failure loses nothing on D1: Resend 429 -> saved, 200, send-failed a
   assert.equal(f2.resend().length, 1, 'retry of the same address can notify');
 });
 
-test('B1 fixed: memory fallback is NOT "saved": email fails -> 503 so the visitor retries', async () => {
-  const store = memoryStore(() => NOW); const f = fakeFetch({ status: 429 });
-  const r = await runFlush({ store, fetch: f, body: { email: 'gone@company.com' } });
-  assert.equal(r.status, 503);
-  assert.deepEqual(r.alerts.map((a) => a.type).sort(), ['no-durable-store', 'send-failed']);
+test('F2 fixed: without a durable store signups are refused: 503, no email, one alert', async () => {
+  for (const store of [null, memoryStore(() => NOW)]) {
+    const f = fakeFetch();
+    const r = await run({ store, fetch: f, body: { email: 'gone@company.com' } });
+    assert.equal(r.status, 503); assert.equal(f.resend().length, 0);
+    assert.deepEqual(r.alerts.map((a) => a.type), ['no-durable-store']);
+  }
+});
+
+test('F5 fixed: one address gets 5 requests a day, whatever the IP', async () => {
+  const store = d1(); const f = fakeFetch(); const got = [];
+  for (let i = 0; i < 6; i++) got.push((await run({ store, fetch: f, ip: `10.9.${i}.1`, body: { email: 'same@company.com' } })).status);
+  assert.deepEqual(got, [200, 200, 200, 200, 200, 429]); assert.equal(f.resend().length, 1);
+});
+
+test('C5 fixed: a store outage after the limits leaves no claim, so a retry still notifies the owner', async () => {
+  const base = d1(); const f = fakeFetch(); let down = true;
+  const store = { ...base, incr: async (k, ttl) => { if (down && k.startsWith('notify:')) throw new Error('D1 down'); return base.incr(k, ttl); } };
+  assert.equal((await run({ store, fetch: f, body: { email: 'retry@company.com' } })).status, 503);
+  down = false;
+  assert.equal((await run({ store, fetch: f, body: { email: 'retry@company.com' } })).status, 200);
+  assert.equal(f.resend().length, 1);
 });
 
 test('B2 fixed: a store that throws gives 503 + store-error alert, never an unhandled 500', async () => {
