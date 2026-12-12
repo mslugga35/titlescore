@@ -1,8 +1,13 @@
-import { test } from 'node:test';
+import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { handleWaitlist, sendAlert, ALERTS, pickEnv } from '../lib/waitlist-flow.mjs';
 import { memoryStore, d1Store, ipBucket, LIMITS } from '../lib/waitlist-guard.mjs';
+
+// AbortSignal.timeout() timers do not keep Node alive, so a test that waits on one was cancelled (Node 22) with the rest.
+let keepAlive;
+before(() => { keepAlive = setInterval(() => {}, 1000); });
+after(() => clearInterval(keepAlive));
 
 const NOW = Date.parse('2026-12-01T13:00:00Z');
 const ENV = { RESEND_API_KEY: 're_test', WAITLIST_NOTIFY_EMAIL: 'owner@company.com', TELEGRAM_BOT_TOKEN: 't', TELEGRAM_ALERT_CHAT_ID: '1' };
