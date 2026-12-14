@@ -111,3 +111,50 @@ test("logs never contain the email address", async () => {
   assert.ok(logs.length > 0);
   for (const l of logs) assert.ok(!l.includes(EMAIL), l);
 });
+
+test("Resend gets the address, the key and a time limit", async () => {
+  let sent;
+  fakeFetch((url, init) => {
+    sent = { url, init };
+    return { ok: true, status: 200 };
+  });
+  await call({ email: "  Visitor@Example.com " });
+  assert.equal(sent.url, "https://api.resend.com/emails");
+  assert.equal(sent.init.headers.Authorization, "Bearer k");
+  assert.ok(sent.init.signal instanceof AbortSignal);
+  const mail = JSON.parse(sent.init.body);
+  assert.equal(mail.to, ENV.WAITLIST_NOTIFY_EMAIL);
+  assert.ok(mail.text.includes(EMAIL));
+});
+
+test("254 characters pass, 255 do not", async () => {
+  fakeFetch(() => ({ ok: true, status: 200 }));
+  const at = (n) => "a".repeat(n - "@example.com".length) + "@example.com";
+  assert.equal((await call({ email: at(254) })).status, 200);
+  assert.equal((await call({ email: at(255) })).status, 400);
+  assert.equal(fetchCalls, 1);
+});
+
+test("other bad bodies give 400 and send nothing", async () => {
+  fakeFetch(() => ({ ok: true, status: 200 }));
+  for (const body of [[], "text", 42, {}, { email: 7 }, { email: "nope" }]) {
+    assert.equal((await call(body)).status, 400);
+  }
+  assert.equal(fetchCalls, 0);
+});
+
+test("the fourth try in a minute gets 429", async () => {
+  fakeFetch(() => ({ ok: true, status: 200 }));
+  const send = () =>
+    onRequestPost({
+      request: new Request("https://x.test/api/waitlist", {
+        method: "POST",
+        headers: { "cf-connecting-ip": "10.9.9.9" },
+        body: JSON.stringify({ email: EMAIL }),
+      }),
+      env: ENV,
+    });
+  const codes = [];
+  for (let i = 0; i < 4; i++) codes.push((await send()).status);
+  assert.deepEqual(codes, [200, 200, 200, 429]);
+});

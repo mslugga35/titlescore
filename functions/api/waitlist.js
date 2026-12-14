@@ -78,9 +78,10 @@ export async function onRequestPost(context) {
           subject: `[TitleScore Waitlist] ${sanitized}`,
           text: `New waitlist signup: ${sanitized}\nTime: ${new Date().toISOString()}`,
         }),
+        signal: AbortSignal.timeout(8000),
       });
     } catch {
-      console.error("[waitlist] signup not saved: Resend request threw");
+      console.error("[waitlist] signup not saved: Resend request failed or timed out");
       return failure();
     }
     if (!res.ok) {
@@ -91,7 +92,7 @@ export async function onRequestPost(context) {
     console.log("[waitlist] new signup recorded");
     return Response.json({ message: "You're on the list!" });
   } catch (error) {
-    console.error("Waitlist error:", error);
+    console.error("[waitlist] unexpected error:", error?.name);
     return Response.json({ error: "Failed to join waitlist" }, { status: 500 });
   }
 }
