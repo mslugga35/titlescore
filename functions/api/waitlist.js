@@ -33,18 +33,40 @@ export async function onRequestPost(context) {
       return Response.json({ error: "Too many requests. Try again in a minute." }, { status: 429 });
     }
 
-    const { email } = await context.request.json();
+    let body;
+    try {
+      body = await context.request.json();
+    } catch {
+      return Response.json({ error: "Valid email required" }, { status: 400 });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return Response.json({ error: "Valid email required" }, { status: 400 });
+    }
+    const { email } = body;
 
-    if (!email || typeof email !== "string" || !EMAIL_RE.test(email.trim())) {
+    if (
+      !email ||
+      typeof email !== "string" ||
+      email.trim().length > 254 ||
+      !EMAIL_RE.test(email.trim())
+    ) {
       return Response.json({ error: "Valid email required" }, { status: 400 });
     }
 
-    const sanitized = email.trim().toLowerCase().slice(0, 254);
-    const resendKey = context.env.RESEND_API_KEY;
-    const notifyEmail = context.env.WAITLIST_NOTIFY_EMAIL;
+    const sanitized = email.trim().toLowerCase();
+    const resendKey = context.env?.RESEND_API_KEY;
+    const notifyEmail = context.env?.WAITLIST_NOTIFY_EMAIL;
+    const failure = () =>
+      Response.json({ error: "Could not save your signup. Please try again." }, { status: 503 });
 
-    if (resendKey && notifyEmail) {
-      const res = await fetch("https://api.resend.com/emails", {
+    if (!resendKey || !notifyEmail) {
+      console.error("[waitlist] signup not saved: notification settings missing");
+      return failure();
+    }
+
+    let res;
+    try {
+      res = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${resendKey}`,
@@ -57,9 +79,13 @@ export async function onRequestPost(context) {
           text: `New waitlist signup: ${sanitized}\nTime: ${new Date().toISOString()}`,
         }),
       });
-      if (!res.ok) {
-        console.error("Resend failed:", res.status);
-      }
+    } catch {
+      console.error("[waitlist] signup not saved: Resend request threw");
+      return failure();
+    }
+    if (!res.ok) {
+      console.error("[waitlist] signup not saved: Resend status", res.status);
+      return failure();
     }
 
     console.log("[waitlist] new signup recorded");
