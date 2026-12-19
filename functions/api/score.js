@@ -8,6 +8,14 @@ const MAX_NICHE_LENGTH = 100;
 const MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
+// Size of the decoded file, computed from the base64 text without decoding it.
+function decodedSize(b64) {
+  let padding = 0;
+  if (b64.endsWith("==")) padding = 2;
+  else if (b64.endsWith("=")) padding = 1;
+  return Math.floor((b64.length * 3) / 4) - padding;
+}
+
 const RATE_LIMIT = 10;
 const RATE_WINDOW_MS = 60_000;
 const rateMap = new Map();
@@ -100,7 +108,7 @@ export async function onRequestPost(context) {
     const content = [];
 
     if (thumbnail_base64) {
-      if (typeof thumbnail_base64 !== "string" || thumbnail_base64.length > MAX_THUMBNAIL_BYTES) {
+      if (typeof thumbnail_base64 !== "string" || decodedSize(thumbnail_base64) > MAX_THUMBNAIL_BYTES) {
         return Response.json({ error: "Thumbnail too large (max 5 MB)" }, { status: 400 });
       }
       const typeGiven = thumbnail_media_type !== undefined && thumbnail_media_type !== null;
