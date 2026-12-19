@@ -112,10 +112,12 @@ test("non-text niche returns 400", async () => {
   assert.equal(res.status, 400);
 });
 
-test("invalid JSON body returns 500", async () => {
+// Was "returns 500 / Failed to generate score" before tjzcqd. That patch deliberately
+// changes malformed JSON to a clear 400, so this expectation moved with it.
+test("invalid JSON body returns 400", async () => {
   const res = await call(undefined, { raw: "{not json" });
-  assert.equal(res.status, 500);
-  assert.equal((await res.json()).error, "Failed to generate score");
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error, "Invalid request body");
   assert.equal(fetchCalls.length, 0);
 });
 

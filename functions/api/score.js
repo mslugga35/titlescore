@@ -76,7 +76,16 @@ export async function onRequestPost(context) {
       return Response.json({ error: "API not configured" }, { status: 503 });
     }
 
-    const { title, niche, thumbnail_base64, thumbnail_media_type } = await context.request.json();
+    let body;
+    try {
+      body = await context.request.json();
+    } catch {
+      return Response.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
+      return Response.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    const { title, niche, thumbnail_base64, thumbnail_media_type } = body;
 
     if (!title || typeof title !== "string" || title.trim().length === 0) {
       return Response.json({ error: "Title is required" }, { status: 400 });
@@ -94,9 +103,11 @@ export async function onRequestPost(context) {
       if (typeof thumbnail_base64 !== "string" || thumbnail_base64.length > MAX_THUMBNAIL_BYTES) {
         return Response.json({ error: "Thumbnail too large (max 5 MB)" }, { status: 400 });
       }
-      const mediaType = ALLOWED_MEDIA_TYPES.includes(thumbnail_media_type)
-        ? thumbnail_media_type
-        : "image/png";
+      const typeGiven = thumbnail_media_type !== undefined && thumbnail_media_type !== null;
+      if (typeGiven && !ALLOWED_MEDIA_TYPES.includes(thumbnail_media_type)) {
+        return Response.json({ error: "Unsupported thumbnail type" }, { status: 400 });
+      }
+      const mediaType = typeGiven ? thumbnail_media_type : "image/png";
 
       content.push({
         type: "image",
