@@ -8,6 +8,14 @@ const MAX_NICHE_LENGTH = 100;
 const MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MEDIA_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
+// Size of the decoded file, computed from the base64 text without decoding it.
+function decodedSize(b64) {
+  let padding = 0;
+  if (b64.endsWith("==")) padding = 2;
+  else if (b64.endsWith("=")) padding = 1;
+  return Math.floor((b64.length * 3) / 4) - padding;
+}
+
 const RATE_LIMIT = 10;
 const RATE_WINDOW_MS = 60_000;
 const rateMap = new Map();
@@ -76,7 +84,16 @@ export async function onRequestPost(context) {
       return Response.json({ error: "API not configured" }, { status: 503 });
     }
 
-    const { title, niche, thumbnail_base64, thumbnail_media_type } = await context.request.json();
+    let body;
+    try {
+      body = await context.request.json();
+    } catch {
+      return Response.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    if (body === null || typeof body !== "object" || Array.isArray(body)) {
+      return Response.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    const { title, niche, thumbnail_base64, thumbnail_media_type } = body;
 
     if (!title || typeof title !== "string" || title.trim().length === 0) {
       return Response.json({ error: "Title is required" }, { status: 400 });
@@ -91,12 +108,14 @@ export async function onRequestPost(context) {
     const content = [];
 
     if (thumbnail_base64) {
-      if (typeof thumbnail_base64 !== "string" || thumbnail_base64.length > MAX_THUMBNAIL_BYTES) {
+      if (typeof thumbnail_base64 !== "string" || decodedSize(thumbnail_base64) > MAX_THUMBNAIL_BYTES) {
         return Response.json({ error: "Thumbnail too large (max 5 MB)" }, { status: 400 });
       }
-      const mediaType = ALLOWED_MEDIA_TYPES.includes(thumbnail_media_type)
-        ? thumbnail_media_type
-        : "image/png";
+      const typeGiven = thumbnail_media_type !== undefined && thumbnail_media_type !== null;
+      if (typeGiven && !ALLOWED_MEDIA_TYPES.includes(thumbnail_media_type)) {
+        return Response.json({ error: "Unsupported thumbnail type" }, { status: 400 });
+      }
+      const mediaType = typeGiven ? thumbnail_media_type : "image/png";
 
       content.push({
         type: "image",

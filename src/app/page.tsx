@@ -128,6 +128,7 @@ export default function Home() {
   const [showNiche, setShowNiche] = useState(false);
   const [waitlistEmail, setWaitlistEmail] = useState("");
   const [waitlistStatus, setWaitlistStatus] = useState<string | null>(null);
+  const [waitlistError, setWaitlistError] = useState<string | null>(null);
   const [waitlistLoading, setWaitlistLoading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -184,6 +185,7 @@ export default function Home() {
   const handleWaitlist = async () => {
     if (!waitlistEmail.includes("@")) return;
     setWaitlistLoading(true);
+    setWaitlistError(null);
     try {
       const res = await fetch("/api/waitlist", {
         method: "POST",
@@ -195,10 +197,10 @@ export default function Home() {
         setWaitlistStatus(data.message);
         setWaitlistEmail("");
       } else {
-        setWaitlistStatus(data.error ?? "Something went wrong");
+        setWaitlistError(data.error ?? "Could not save your signup. Please try again.");
       }
     } catch {
-      setWaitlistStatus("Something went wrong");
+      setWaitlistError("Could not save your signup. Please try again.");
     } finally {
       setWaitlistLoading(false);
     }
@@ -766,6 +768,11 @@ export default function Home() {
                   )}
                 </button>
               </div>
+            )}
+            {waitlistError && (
+              <p className="text-sm text-left" role="alert" style={{ color: "#f87171" }}>
+                {waitlistError}
+              </p>
             )}
             <p className="text-xs" style={{ color: "rgba(180,180,220,0.22)" }}>
               No spam. Unsubscribe anytime.
